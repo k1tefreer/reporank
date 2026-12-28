@@ -405,3 +405,108 @@ class TestHybridRetriever:
         r.index(self._docs())
         files = r.search_files("token", top_k=5)
         assert len(files) == len(set(files))
+
+# ============================== W6: Cross-Encoder 重排 ==============================
+from reporank.retrieval.base import Document, Hit, Retriever
+from reporank.retrieval.rerank import CrossEncoderScorer, RerankRetriever
+
+
+class FakeBase(Retriever):
+    """固定返回一个已知顺序的基础检索器。"""
+    name = "fake-base"
+    def __init__(self, order): self.order = order; self.docs = []
+    def index(self, docs): self.docs = docs
+    def search(self, query, top_k=30):
+        return [Hit(p, p, -float(i)) for i, p in enumerate(self.order[:top_k])]
+    def search_files(self, query, top_k=30): return self.order[:top_k]
+
+
+def fake_scorer(keyword):
+    """含关键词的 chunk 得高分。"""
+    def fn(pairs):
+        return [1.0 if keyword in d else 0.0 for _, d in pairs]
+    return CrossEncoderScorer("fake/m", use_cache=False, score_fn=fn)
+
+
+DOCS = [
+    Document("a.py::1", "a.py", "unrelated filler"),
+    Document("b.py::1", "b.py", "unrelated filler"),
+    Document("c.py::1", "c.py", "the GOLDEN answer lives here"),
+    Document("d.py::1", "d.py", "unrelated filler"),
+]
+ORDER = ["a.py", "b.py", "c.py", "d.py"]
+
+
+def test_promotes_relevant_file_to_top():
+    r = RerankRetriever(FakeBase(ORDER), scorer=fake_scorer("GOLDEN"), depth=4)
+    r.index(DOCS)
+    assert r.search_files("q", top_k=4)[0] == "c.py"
+
+def test_depth_limits_what_can_move():
+    # depth=2 时 c.py 在候选之外，重排无法救它 —— 机制边界
+    r = RerankRetriever(FakeBase(ORDER), scorer=fake_scorer("GOLDEN"), depth=2)
+    r.index(DOCS)
+    assert r.search_files("q", top_k=4)[0] != "c.py"
+
+def test_tail_order_preserved_after_depth():
+    r = RerankRetriever(FakeBase(ORDER), scorer=fake_scorer("GOLDEN"), depth=2)
+    r.index(DOCS)
+    out = r.search_files("q", top_k=4)
+    assert out[2:] == ["c.py", "d.py"]   # depth 之后保持基线顺序
+
+def test_recall_at_depth_is_invariant():
+    """重排不改变 Top-depth 的集合，只改变其内部顺序。"""
+    r = RerankRetriever(FakeBase(ORDER), scorer=fake_scorer("GOLDEN"), depth=4)
+    r.index(DOCS)
+    assert set(r.search_files("q", top_k=4)) == set(ORDER)
+
+def test_chunk_preselection_caps_model_calls():
+    calls = {"n": 0}
+    def fn(pairs):
+        calls["n"] += len(pairs); return [0.0] * len(pairs)
+    many = [Document(f"big.py::{i}", "big.py", f"chunk {i} text") for i in range(50)]
+    r = RerankRetriever(FakeBase(["big.py"]), scorer=CrossEncoderScorer("m", use_cache=False, score_fn=fn),
+                        depth=5, chunks_per_file=3)
+    r.index(many)
+    r.search_files("q", top_k=5)
+    assert calls["n"] == 3   # 50 个 chunk 只有 3 个进模型
+
+def test_file_score_is_max_over_chunks():
+    docs = [Document("x.py::1", "x.py", "nothing"), Document("x.py::2", "x.py", "GOLDEN"),
+            Document("y.py::1", "y.py", "nothing at all")]
+    r = RerankRetriever(FakeBase(["y.py", "x.py"]), scorer=fake_scorer("GOLDEN"),
+                        depth=2, chunks_per_file=5)
+    r.index(docs)
+    assert r.search_files("q", top_k=2)[0] == "x.py"
+
+def test_blend_keeps_some_base_prior():
+    # blend=1.0 完全信任基线，重排结果应等于基线顺序
+    r = RerankRetriever(FakeBase(ORDER), scorer=fake_scorer("GOLDEN"), depth=4, blend=1.0)
+    r.index(DOCS)
+    assert r.search_files("q", top_k=4) == ORDER
+
+def test_empty_base_is_safe():
+    r = RerankRetriever(FakeBase([]), scorer=fake_scorer("GOLDEN"), depth=4)
+    r.index(DOCS)
+    assert r.search_files("q", top_k=4) == []
+
+def test_scorer_cache_hits(tmp_path, monkeypatch):
+    import reporank.retrieval.rerank as R
+    monkeypatch.setattr(R, "CE_CACHE", tmp_path / "ce")
+    calls = {"n": 0}
+    def fn(pairs):
+        calls["n"] += len(pairs); return [0.5] * len(pairs)
+    s1 = R.CrossEncoderScorer("m", score_fn=fn); s1.score("q", ["d1", "d2"])
+    assert calls["n"] == 2
+    s2 = R.CrossEncoderScorer("m", score_fn=fn); s2.score("q", ["d1", "d2"])
+    assert calls["n"] == 2 and s2.cache_stats["hit"] == 2
+
+def test_cache_key_separates_queries(tmp_path, monkeypatch):
+    import reporank.retrieval.rerank as R
+    monkeypatch.setattr(R, "CE_CACHE", tmp_path / "ce")
+    calls = {"n": 0}
+    def fn(pairs):
+        calls["n"] += len(pairs); return [0.5] * len(pairs)
+    s = R.CrossEncoderScorer("m", score_fn=fn)
+    s.score("q1", ["d"]); s.score("q2", ["d"])
+    assert calls["n"] == 2   # 同文档不同查询必须分别打分

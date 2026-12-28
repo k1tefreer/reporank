@@ -16,7 +16,11 @@
 
   # 4. W5 融合
   python scripts/run_eval.py --data data/swebench_lite.jsonl \
-      --retriever rrf --chunking ast --emb-model bge-small --limit 50
+      --retriever rrf-best --chunking ast --emb-model bge-small --limit 50
+
+  # 5. W6 重排
+  python scripts/run_eval.py --data data/swebench_lite.jsonl \
+      --retriever rerank-q200-d10 --chunking ast --emb-model bge-small --limit 50
 """
 
 from __future__ import annotations
@@ -35,16 +39,22 @@ from reporank.eval.runner import run_eval, save_results
 from reporank.retrieval.bm25 import BM25Retriever
 from reporank.retrieval.dense import DenseRetriever, PrefilteredDenseRetriever
 from reporank.retrieval.fusion import HybridRetriever
+from reporank.retrieval.rerank import CrossEncoderScorer, RerankRetriever
 
-EMB_MODEL = "minilm"  # 由 --emb-model 覆盖
+# --------------------------------------------------------------------------
+# 模型共享。retriever_fn() 每条实例调用一次，若每次都 new 一个模型，
+# 权重会被重复加载 N 次（实测 50 条实例多花 10 分钟以上）。
+# --------------------------------------------------------------------------
 
-# 模型加载很贵。retriever_fn() 每条实例调用一次，若每次都 new 一个
-# Embedder，模型会被重复加载 N 次（实测 50 条实例多花 10 分钟以上）。
-# 这里全局复用一个实例。
+EMB_MODEL = "minilm"   # 由 --emb-model 覆盖
+CE_MODEL = "ce-mini"   # 由 --ce-model 覆盖
+
 _EMBEDDER = None
+_SCORER = None
 
 
 def _emb():
+    """共享的 Bi-Encoder（稠密检索用）。"""
     global _EMBEDDER
     if _EMBEDDER is None:
         from reporank.index.embedder import Embedder
@@ -53,9 +63,30 @@ def _emb():
     return _EMBEDDER
 
 
-# 检索器注册表。W3-W7 每加一种方法，在这里加一行即可，
-# 评测脚本其他部分完全不用动。
+def _ce():
+    """共享的 Cross-Encoder（重排用）。"""
+    global _SCORER
+    if _SCORER is None:
+        _SCORER = CrossEncoderScorer(CE_MODEL)
+    return _SCORER
+
+
+def _rrf_best():
+    """W5 最优融合配置，同时作为 W6 重排的基础检索器。"""
+    return HybridRetriever(method="rrf", rrf_k=10, dense_weight=2.0, embedder=_emb())
+
+
+def _rr(**kw):
+    """W6 重排的简写：基础检索器固定为 rrf-best。"""
+    return RerankRetriever(_rrf_best(), scorer=_ce(), **kw)
+
+
+# --------------------------------------------------------------------------
+# 检索器注册表。每加一种方法在这里加一行即可，评测脚本其他部分不用动。
+# --------------------------------------------------------------------------
+
 RETRIEVERS = {
+    # ---- W1-W2: BM25 基线与消融 ----
     "bm25": lambda: BM25Retriever(),
     "bm25-naive": lambda: BM25Retriever(naive_tokenizer=True),
     "bm25-nopath": lambda: BM25Retriever(path_boost=0),
@@ -67,19 +98,24 @@ RETRIEVERS = {
     "bm25-b0.9": lambda: BM25Retriever(b=0.9),
     "bm25-k1.2": lambda: BM25Retriever(k1=1.2),
     "bm25-k2.0": lambda: BM25Retriever(k1=2.0),
-    # W3.5 最终基线（后续所有实验以此为准）
+
+    # ---- W3.5: 调优后的稀疏基线 ----
     "bm25-tuned": lambda: BM25Retriever(k1=1.2, b=0.75, path_boost=10),
     "bm25-tuned-b05": lambda: BM25Retriever(k1=1.2, b=0.5, path_boost=10),
-    # W3: chunk -> file 的分数聚合方式对照
+
+    # ---- W3: chunk -> file 的分数聚合方式对照 ----
     "bm25-sum": lambda: BM25Retriever(agg="sum"),
     "bm25-topksum": lambda: BM25Retriever(agg="topk_sum"),
-    # W4: 稠密检索
+
+    # ---- W4: 稠密检索 ----
     "dense": lambda: DenseRetriever(embedder=_emb()),
     "dense-topksum": lambda: DenseRetriever(embedder=_emb(), agg="topk_sum"),
     "prefilter100": lambda: PrefilteredDenseRetriever(prefilter_files=100, embedder=_emb()),
     "prefilter200": lambda: PrefilteredDenseRetriever(prefilter_files=200, embedder=_emb()),
     "prefilter500": lambda: PrefilteredDenseRetriever(prefilter_files=500, embedder=_emb()),
-    # W5: 融合。单路模式是健全性检查，应复现各自单独跑的数字
+
+    # ---- W5: 融合 ----
+    # 单路模式是健全性检查，应复现各自单独跑的数字
     "hybrid-bm25only": lambda: HybridRetriever(method="bm25_only", embedder=_emb()),
     "hybrid-denseonly": lambda: HybridRetriever(method="dense_only", embedder=_emb()),
     # RRF：k 控制头部名次的权重差距
@@ -91,22 +127,44 @@ RETRIEVERS = {
     "rrf-w2:1": lambda: HybridRetriever(method="rrf", bm25_weight=2.0, embedder=_emb()),
     "rrf-w1:2": lambda: HybridRetriever(method="rrf", dense_weight=2.0, embedder=_emb()),
     "rrf-w1:3": lambda: HybridRetriever(method="rrf", dense_weight=3.0, embedder=_emb()),
-
-
-        # W5: k 与权重的组合（两个维度都单独有效，验证能否叠加）
+    # k 与权重的组合（两个维度都单独有效，验证能否叠加）
     "rrf-k10-w1:2": lambda: HybridRetriever(method="rrf", rrf_k=10, dense_weight=2.0, embedder=_emb()),
     "rrf-k10-w1:3": lambda: HybridRetriever(method="rrf", rrf_k=10, dense_weight=3.0, embedder=_emb()),
     "rrf-k5-w1:2": lambda: HybridRetriever(method="rrf", rrf_k=5, dense_weight=2.0, embedder=_emb()),
     "rrf-k30-w1:2": lambda: HybridRetriever(method="rrf", rrf_k=30, dense_weight=2.0, embedder=_emb()),
-
-
     # 分数融合对照：RRF 丢弃分数大小，这组检验那个取舍值不值
     "score-minmax": lambda: HybridRetriever(method="score", norm="minmax", embedder=_emb()),
     "score-zscore": lambda: HybridRetriever(method="score", norm="zscore", embedder=_emb()),
+    # W5 最终配置（后续所有实验以此为融合基线）
+    "rrf-best": lambda: _rrf_best(),
+
+    # ---- W6: Cross-Encoder 重排 ----
+    # depth 决定前向次数（成本），也决定 R@depth 之后的指标不再变化（能力边界）
+    "rerank-d10": lambda: _rr(depth=10),
+    "rerank-d20": lambda: _rr(depth=20),
+    "rerank-d30": lambda: _rr(depth=30),
+    "rerank-d50": lambda: _rr(depth=50),
+    # blend 保留部分基线名次信号，防止重排器完全推翻已经很强的基线
+    "rerank-blend0.3": lambda: _rr(depth=20, blend=0.3),
+    "rerank-blend0.5": lambda: _rr(depth=20, blend=0.5),
+    # 文件内送进模型的 chunk 数
+    "rerank-c1": lambda: _rr(depth=20, chunks_per_file=1),
+    "rerank-c5": lambda: _rr(depth=20, chunks_per_file=5),
+    # 诊断：ms-marco 训练于短查询（~6 词），issue 全文严重超出分布
+    "rerank-q200": lambda: _rr(depth=20, max_query_chars=200),
+    "rerank-q500": lambda: _rr(depth=20, max_query_chars=500),
+    "rerank-q200-d10": lambda: _rr(depth=10, max_query_chars=200),
+    # 最终轮：CE 是否携带互补信号。事先定的判断规则——
+    # 无配置在 R@1 与 MRR 上同时超过 rrf-best，则 W6 记为负面结果
+    "rerank-q200-d10-b0.3": lambda: _rr(depth=10, max_query_chars=200, blend=0.3),
+    "rerank-q200-d10-b0.5": lambda: _rr(depth=10, max_query_chars=200, blend=0.5),
+    "rerank-q200-d10-b0.7": lambda: _rr(depth=10, max_query_chars=200, blend=0.7),
 }
 
 # 需要嵌入模型的检索器前缀，用于日志标注
-_NEEDS_EMB = ("dense", "prefilter", "rrf", "score", "hybrid")
+_NEEDS_EMB = ("dense", "prefilter", "rrf", "score", "hybrid", "rerank")
+# 需要 Cross-Encoder 的前缀
+_NEEDS_CE = ("rerank",)
 
 
 def main() -> None:
@@ -128,12 +186,18 @@ def main() -> None:
         default="minilm",
         help="嵌入模型: minilm(22M) / bge-small(33M) / qwen3-0.6b(600M) 或任意 HF 模型名",
     )
+    ap.add_argument(
+        "--ce-model",
+        default="ce-mini",
+        help="重排模型: ce-tiny(4M) / ce-mini(22M,默认) / ce-base(33M) 或任意 HF 模型名",
+    )
     ap.add_argument("--out", default="results")
     ap.add_argument("--run-name", default="")
     args = ap.parse_args()
 
-    global EMB_MODEL
+    global EMB_MODEL, CE_MODEL
     EMB_MODEL = args.emb_model
+    CE_MODEL = args.ce_model
 
     instances = load_jsonl(args.data)
     if args.limit:
@@ -157,6 +221,8 @@ def main() -> None:
     tag = f"{args.retriever} [chunking={args.chunking}]"
     if args.retriever.startswith(_NEEDS_EMB):
         tag += f" [emb={args.emb_model}]"
+    if args.retriever.startswith(_NEEDS_CE):
+        tag += f" [ce={args.ce_model}]"
     print(f"running {tag} on {len(instances)} instances ...")
 
     agg, scores = run_eval(
@@ -170,6 +236,12 @@ def main() -> None:
     print(format_report(agg))
     print()
     print(f"skipped: {agg['skipped']}   gold_not_in_corpus: {agg['gold_not_in_corpus']}")
+
+    # 重排很贵，缓存命中率直接反映重复实验的成本
+    if args.retriever.startswith(_NEEDS_CE) and _SCORER is not None:
+        st = _SCORER.cache_stats
+        print(f"cross-encoder cache: {st['hit']} hit / {st['miss']} miss "
+              f"({st['hit_rate']:.1%} hit rate)")
 
     run_name = args.run_name or f"{args.retriever}_{args.chunking}_{datetime.now():%m%d_%H%M}"
     out = save_results(

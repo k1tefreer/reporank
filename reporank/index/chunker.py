@@ -121,12 +121,12 @@ def _collect_chunks(tree: ast.Module, lines: list[str]) -> list[Chunk]:
     covered: set[int] = set()  # 已被函数/类占用的行
 
     for node in tree.body:
-        if isinstance(node, _FUNC_TYPES):
+        if isinstance(node, _FUNC_TYPES): # 顶层函数 → 一个 chunk
             s, e = _node_span(node)
             chunks.append(Chunk(node.name, s, e, _extract(lines, s, e)))
             covered.update(range(s, e + 1))
 
-        elif isinstance(node, ast.ClassDef):
+        elif isinstance(node, ast.ClassDef): # 类 → 类头 + 每个方法各一个
             cs, ce = _node_span(node)
             covered.update(range(cs, ce + 1))
 
