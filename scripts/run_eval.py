@@ -21,6 +21,10 @@
   # 5. W6 重排
   python scripts/run_eval.py --data data/swebench_lite.jsonl \
       --retriever rerank-q200-d10 --chunking ast --emb-model bge-small --limit 50
+
+  # 6. W7 图先验（先跑 scripts/graph_diag.py 确认有信号）
+  python scripts/run_eval.py --data data/swebench_lite.jsonl \
+      --retriever graph-ppr-w1 --chunking ast --emb-model bge-small --limit 50
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ from reporank.eval.runner import run_eval, save_results
 from reporank.retrieval.bm25 import BM25Retriever
 from reporank.retrieval.dense import DenseRetriever, PrefilteredDenseRetriever
 from reporank.retrieval.fusion import HybridRetriever
+from reporank.retrieval.graph_prior import GraphPriorRetriever
 from reporank.retrieval.rerank import CrossEncoderScorer, RerankRetriever
 
 # --------------------------------------------------------------------------
@@ -79,6 +84,11 @@ def _rrf_best():
 def _rr(**kw):
     """W6 重排的简写：基础检索器固定为 rrf-best。"""
     return RerankRetriever(_rrf_best(), scorer=_ce(), **kw)
+
+
+def _gp(**kw):
+    """W7 图先验的简写：基础检索器固定为 rrf-best，只在 Top-20 内调序。"""
+    return GraphPriorRetriever(_rrf_best(), **kw)
 
 
 # --------------------------------------------------------------------------
@@ -159,10 +169,22 @@ RETRIEVERS = {
     "rerank-q200-d10-b0.3": lambda: _rr(depth=10, max_query_chars=200, blend=0.3),
     "rerank-q200-d10-b0.5": lambda: _rr(depth=10, max_query_chars=200, blend=0.5),
     "rerank-q200-d10-b0.7": lambda: _rr(depth=10, max_query_chars=200, blend=0.7),
+
+    # ---- W7: 代码依赖图先验 ----
+    # 只在 rrf-best 的 Top-20 内调序，R@20 必须保持 0.920（不变量）
+    # 全局 PageRank：与查询无关的文件重要性
+    "graph-global-w0.5": lambda: _gp(mode="global", weight=0.5),
+    "graph-global-w1": lambda: _gp(mode="global", weight=1.0),
+    # 个性化 PageRank：与头部候选的结构接近度（图上的相关反馈）
+    "graph-ppr-w0.5": lambda: _gp(mode="ppr", weight=0.5),
+    "graph-ppr-w1": lambda: _gp(mode="ppr", weight=1.0),
+    "graph-ppr-w2": lambda: _gp(mode="ppr", weight=2.0),
+    # 消融：只用 import 边，去掉按唯一定义推断的引用边
+    "graph-ppr-noref-w1": lambda: _gp(mode="ppr", weight=1.0, ref_edges=False),
 }
 
 # 需要嵌入模型的检索器前缀，用于日志标注
-_NEEDS_EMB = ("dense", "prefilter", "rrf", "score", "hybrid", "rerank")
+_NEEDS_EMB = ("dense", "prefilter", "rrf", "score", "hybrid", "rerank", "graph")
 # 需要 Cross-Encoder 的前缀
 _NEEDS_CE = ("rerank",)
 
