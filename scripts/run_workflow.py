@@ -101,7 +101,7 @@ def main() -> None:
     run_name = args.run_name or f"wf_{args.llm}_{datetime.now():%m%d_%H%M}"
     out = Path(args.out) / run_name
     out.mkdir(parents=True, exist_ok=True)
-    print(f"running workflow [{llm.model}] on {len(instances)} instances -> {out}")
+    print(f"running workflow [{llm.model} via {getattr(llm, 'api', '-')}] on {len(instances)} instances -> {out}")
 
     rows: list[dict] = []
     t_start = time.time()
@@ -184,7 +184,8 @@ def main() -> None:
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
     (out / "config.json").write_text(json.dumps(
-        {**vars(args), "model_resolved": llm.model, "base_url": getattr(llm, "base_url", None)},
+        {**vars(args), "model_resolved": llm.model, "base_url": getattr(llm, "base_url", None),
+         "api": getattr(llm, "api", None), "reasoning": getattr(llm, "reasoning", None)},
         indent=2, ensure_ascii=False))
 
     n = summary["instances"]

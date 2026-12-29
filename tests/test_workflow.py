@@ -1,5 +1,7 @@
 """W8：修改块、补丁指标、LLM 客户端、修复流水线。"""
 
+import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -445,3 +447,132 @@ class TestExtractJson:
 
     def test_non_object(self):
         assert extract_json("[1, 2]") is None
+
+
+# ---------------- responses 接口（W8 补充：codex 渠道的中转站只支持 /v1/responses） ----------------
+
+from types import SimpleNamespace as NS
+
+import httpx
+import openai
+
+
+def _status_error(cls, code, msg):
+    resp = httpx.Response(code, request=httpx.Request("POST", "http://x/v1/chat/completions"))
+    return cls(msg, response=resp, body=None)
+
+
+class FakeResponsesClient:
+    """模拟 openai.OpenAI，记录 responses.create 收到的参数，返回预设事件流。"""
+
+    def __init__(self, events):
+        self.kw = None
+        outer = self
+
+        class _R:
+            def create(self, **kw):
+                outer.kw = kw
+                return iter(events)
+
+        self.responses = _R()
+
+
+def _events(text="OK", pt=12, ct=5, chunks=2):
+    step = max(1, len(text) // chunks)
+    deltas = [NS(type="response.output_text.delta", delta=text[i:i + step]) for i in range(0, len(text), step)]
+    done = NS(type="response.completed", response=NS(usage=NS(input_tokens=pt, output_tokens=ct), output_text=text))
+    return [NS(type="response.created")] + deltas + [done]
+
+
+class TestResponsesAPI:
+    def test_split_messages(self):
+        ins, inp = L.split_messages([{"role": "system", "content": "S1"}, {"role": "system", "content": "S2"},
+                                     {"role": "user", "content": "U"}])
+        assert ins == "S1\n\nS2" and inp == [{"role": "user", "content": "U"}]
+
+    def test_split_messages_default_instructions(self):
+        ins, inp = L.split_messages(MSG)
+        assert ins == L.DEFAULT_INSTRUCTIONS and inp == MSG
+
+    def test_collect_stream_joins_deltas_and_usage(self):
+        assert L.collect_stream(_events("hello world", 30, 7)) == ("hello world", 30, 7)
+
+    def test_collect_stream_falls_back_to_output_text(self):
+        done = NS(type="response.completed", response=NS(usage=NS(input_tokens=1, output_tokens=2), output_text="full"))
+        assert L.collect_stream([done]) == ("full", 1, 2)
+
+    def test_collect_stream_failed_event_raises(self):
+        with pytest.raises(TransientLLMError):
+            L.collect_stream([NS(type="response.failed", response=NS(error="overloaded"))])
+
+    def test_responses_transport_request_shape(self, monkeypatch):
+        fake = FakeResponsesClient(_events("OK"))
+        monkeypatch.setattr(openai, "OpenAI", lambda **kw: fake)
+        t = L._openai_transport("http://x", "k", 10, api="responses", reasoning="low")
+        text, pt, ct = t("m", [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}], 0.0, 99)
+        assert (text, pt, ct) == ("OK", 12, 5)
+        kw = fake.kw
+        assert kw["instructions"] == "S" and kw["input"] == [{"role": "user", "content": "U"}]
+        assert kw["max_output_tokens"] == 99 and kw["stream"] is True and kw["store"] is False
+        assert kw["reasoning"] == {"effort": "low"}
+        assert "temperature" not in kw                      # 推理模型不接受 temperature
+
+    def test_reasoning_default_not_sent(self, monkeypatch):
+        fake = FakeResponsesClient(_events())
+        monkeypatch.setattr(openai, "OpenAI", lambda **kw: fake)
+        L._openai_transport("http://x", "k", 10, api="responses", reasoning="default")("m", MSG, 0.0, 10)
+        assert "reasoning" not in fake.kw
+
+    def test_unsupported_endpoint_is_config_error_not_retried(self):
+        e = _status_error(openai.InternalServerError, 500,
+                          "Error code: 500 - codex channel: /v1/chat/completions endpoint not supported")
+
+        def boom():
+            raise e
+        with pytest.raises(LLMConfigError, match="REPORANK_LLM_API=responses"):
+            L._call_guarded(boom, "chat")
+
+    def test_ordinary_500_still_transient(self):
+        e = _status_error(openai.InternalServerError, 500, "upstream overloaded")
+
+        def boom():
+            raise e
+        with pytest.raises(TransientLLMError):
+            L._call_guarded(boom, "chat")
+
+    def test_404_is_config_error(self):
+        e = _status_error(openai.NotFoundError, 404, "not found")
+
+        def boom():
+            raise e
+        with pytest.raises(LLMConfigError, match="REPORANK_LLM_API=chat"):
+            L._call_guarded(boom, "responses")
+
+    def test_bad_api_style_rejected(self):
+        with pytest.raises(LLMConfigError):
+            LLMClient("m", api="grpc", transport=lambda *a: ("", 0, 0))
+
+    def test_from_env_reads_api_and_reasoning(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text("REPORANK_LLM_API=responses\nREPORANK_LLM_REASONING=medium\n")
+        for k in (L.ENV_API, L.ENV_REASONING):
+            monkeypatch.delenv(k, raising=False)
+        monkeypatch.setenv(L.ENV_BASE_URL, "http://x")
+        monkeypatch.setenv(L.ENV_API_KEY, "k")
+        monkeypatch.setattr(openai, "OpenAI", lambda **kw: FakeResponsesClient([]))
+        c = LLMClient.from_env(model="m")
+        assert c.api == "responses" and c.reasoning == "medium"
+        for k in (L.ENV_API, L.ENV_REASONING):             # 不污染其他测试
+            monkeypatch.delenv(k, raising=False)
+
+    def test_chat_mode_cache_key_unchanged(self, llm_cache):
+        t, _ = counting_transport()
+        c = LLMClient("m", transport=t)
+        blob = json.dumps({"m": "m", "msg": MSG, "t": 0.0, "mt": 4096}, ensure_ascii=False, sort_keys=True)
+        assert c._key(MSG, 4096) == hashlib.sha1(blob.encode()).hexdigest()   # 旧缓存仍可命中
+
+    def test_cache_key_separates_api_styles(self, llm_cache):
+        t, _ = counting_transport()
+        a = LLMClient("m", transport=t)
+        b = LLMClient("m", transport=t, api="responses")
+        assert a._key(MSG, 10) != b._key(MSG, 10)

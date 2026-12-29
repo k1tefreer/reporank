@@ -15,6 +15,12 @@
   服务商的输出也不完全确定；有缓存，重跑实验的结果才可复现，也不重复花钱
 
   每次调用记录 token 数与耗时，命中缓存的调用单独计数（不计费）
+
+  支持两种接口格式，用 REPORANK_LLM_API 选择：
+    chat       /v1/chat/completions（默认，DeepSeek、通义千问等国内服务商都是这种）
+    responses  /v1/responses（OpenAI 的新接口；有些中转站的 codex 渠道只支持这种）
+  responses 模式下不传 temperature（推理模型不接受），用流式接收，
+  推理强度由 REPORANK_LLM_REASONING 设置（默认 low）
 """
 
 from __future__ import annotations
@@ -40,6 +46,11 @@ PROVIDERS = {
 ENV_BASE_URL = "REPORANK_LLM_BASE_URL"
 ENV_API_KEY = "REPORANK_LLM_API_KEY"
 ENV_MODEL = "REPORANK_LLM_MODEL"
+ENV_API = "REPORANK_LLM_API"
+ENV_REASONING = "REPORANK_LLM_REASONING"
+API_STYLES = ("chat", "responses")
+DEFAULT_REASONING = "low"
+DEFAULT_INSTRUCTIONS = "You are a helpful assistant."
 
 
 class TransientLLMError(Exception):
@@ -76,28 +87,84 @@ def load_dotenv(path: str | Path = ".env") -> None:
         os.environ.setdefault(k.strip(), v.strip().strip("'\""))
 
 
-def _openai_transport(base_url: str, api_key: str, timeout: float) -> Transport:
+def _is_unsupported_endpoint(msg: str) -> bool:
+    """中转站对不支持的接口有时返回 404，有时返回 500 + 'not supported'。两种都不该重试。"""
+    m = msg.lower()
+    return "not supported" in m and ("endpoint" in m or "/v1/" in m)
+
+
+def _call_guarded(fn, api: str):
+    """调用 SDK，把异常统一翻译成 TransientLLMError / LLMConfigError。"""
+    import openai
+
+    try:
+        return fn()
+    except openai.AuthenticationError as e:
+        raise LLMConfigError(f"鉴权失败，请检查 {ENV_API_KEY}: {e}") from e
+    except (openai.NotFoundError, openai.InternalServerError) as e:
+        if isinstance(e, openai.NotFoundError) or _is_unsupported_endpoint(str(e)):
+            other = "responses" if api == "chat" else "chat"
+            raise LLMConfigError(
+                f"该接口不支持 {api} 格式，试试在 .env 里设置 {ENV_API}={other}: {e}") from e
+        raise TransientLLMError(f"{type(e).__name__}: {e}") from e
+    except (openai.APIConnectionError, openai.APITimeoutError, openai.RateLimitError) as e:
+        raise TransientLLMError(f"{type(e).__name__}: {e}") from e
+    except openai.BadRequestError as e:
+        raise LLMConfigError(f"请求参数被拒绝（模型名或参数不被支持）: {e}") from e
+
+
+def split_messages(messages: list[dict]) -> tuple[str, list[dict]]:
+    """chat 格式 -> responses 格式：system 消息合并成 instructions，其余作为 input。"""
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    rest = [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"]
+    return system or DEFAULT_INSTRUCTIONS, rest
+
+
+def collect_stream(events) -> tuple[str, int, int]:
+    """从 responses 的流式事件里拼出文本和用量。"""
+    parts: list[str] = []
+    final = None
+    for ev in events:
+        t = getattr(ev, "type", "")
+        if t == "response.output_text.delta":
+            parts.append(ev.delta)
+        elif t in ("response.completed", "response.incomplete"):
+            final = ev.response
+        elif t in ("response.failed", "error"):
+            r = getattr(ev, "response", None)
+            err = getattr(r, "error", None) or getattr(ev, "message", None) or t
+            raise TransientLLMError(f"responses 流返回错误: {err}")
+    text = "".join(parts)
+    u = getattr(final, "usage", None)
+    if not text and final is not None:  # 有的实现不发 delta，只在最后给完整输出
+        text = getattr(final, "output_text", "") or ""
+    return text, (getattr(u, "input_tokens", 0) or 0), (getattr(u, "output_tokens", 0) or 0)
+
+
+def _openai_transport(base_url: str, api_key: str, timeout: float,
+                      api: str = "chat", reasoning: str | None = DEFAULT_REASONING) -> Transport:
     import openai
 
     # 关掉 SDK 自带的重试，统一由 LLMClient 重试，便于记录与控制
     client = openai.OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
-    transient = (openai.APIConnectionError, openai.APITimeoutError,
-                 openai.RateLimitError, openai.InternalServerError)
 
-    def call(model, messages, temperature, max_tokens):
-        try:
-            resp = client.chat.completions.create(
-                model=model, messages=messages, temperature=temperature, max_tokens=max_tokens,
-            )
-        except transient as e:
-            raise TransientLLMError(f"{type(e).__name__}: {e}") from e
-        except openai.AuthenticationError as e:
-            raise LLMConfigError(f"鉴权失败，请检查 {ENV_API_KEY}: {e}") from e
+    def call_chat(model, messages, temperature, max_tokens):
+        resp = _call_guarded(lambda: client.chat.completions.create(
+            model=model, messages=messages, temperature=temperature, max_tokens=max_tokens,
+        ), "chat")
         text = resp.choices[0].message.content or ""
         u = resp.usage
         return text, (u.prompt_tokens if u else 0), (u.completion_tokens if u else 0)
 
-    return call
+    def call_responses(model, messages, temperature, max_tokens):
+        instructions, inp = split_messages(messages)
+        kw = dict(model=model, instructions=instructions, input=inp,
+                  max_output_tokens=max_tokens, store=False, stream=True)
+        if reasoning and reasoning != "default":
+            kw["reasoning"] = {"effort": reasoning}
+        return _call_guarded(lambda: collect_stream(client.responses.create(**kw)), "responses")
+
+    return call_responses if api == "responses" else call_chat
 
 
 class LLMClient:
@@ -112,6 +179,8 @@ class LLMClient:
         timeout: float = 120.0,
         max_retries: int = 4,
         use_cache: bool = True,
+        api: str = "chat",
+        reasoning: str | None = DEFAULT_REASONING,
         transport: Transport | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -119,6 +188,10 @@ class LLMClient:
         self.base_url = base_url
         self.temperature = temperature
         self.max_tokens = max_tokens
+        if api not in API_STYLES:
+            raise LLMConfigError(f"{ENV_API} 只能是 {' 或 '.join(API_STYLES)}，收到 {api!r}")
+        self.api = api
+        self.reasoning = reasoning if api == "responses" else None
         self.max_retries = max_retries
         self.use_cache = use_cache
         self._sleep = sleep
@@ -128,13 +201,13 @@ class LLMClient:
                 raise LLMConfigError(f"缺少 API key：请设置环境变量 {ENV_API_KEY}，或写进仓库根目录的 .env")
             if not base_url:
                 raise LLMConfigError(f"缺少接口地址：请设置 {ENV_BASE_URL}，或用 --provider 指定服务商")
-            transport = _openai_transport(base_url, api_key, timeout)
+            transport = _openai_transport(base_url, api_key, timeout, api, self.reasoning)
         self._transport = transport
         self.usage = {"calls": 0, "cached_calls": 0, "prompt_tokens": 0,
                       "completion_tokens": 0, "latency_s": 0.0, "retries": 0}
 
     def __repr__(self) -> str:  # 不打印 key
-        return f"LLMClient(model={self.model!r}, base_url={self.base_url!r})"
+        return f"LLMClient(model={self.model!r}, base_url={self.base_url!r}, api={self.api!r})"
 
     @classmethod
     def from_env(cls, *, provider: str | None = None, model: str | None = None, **kw) -> "LLMClient":
@@ -145,14 +218,18 @@ class LLMClient:
         model = model or os.environ.get(ENV_MODEL)
         if not model:
             raise LLMConfigError(f"缺少模型名：请用 --model 指定，或设置 {ENV_MODEL}")
+        kw.setdefault("api", os.environ.get(ENV_API, "chat").strip().lower() or "chat")
+        kw.setdefault("reasoning", os.environ.get(ENV_REASONING, DEFAULT_REASONING).strip().lower())
         return cls(model, base_url=base_url, api_key=os.environ.get(ENV_API_KEY), **kw)
 
     def set_trace(self, fn: Callable[[dict], None] | None) -> None:
         self._trace = fn
 
     def _key(self, messages: list, max_tokens: int) -> str:
-        blob = json.dumps({"m": self.model, "msg": messages, "t": self.temperature, "mt": max_tokens},
-                          ensure_ascii=False, sort_keys=True)
+        d = {"m": self.model, "msg": messages, "t": self.temperature, "mt": max_tokens}
+        if self.api != "chat":  # chat 模式保持原来的 key，旧缓存仍然有效
+            d.update(api=self.api, r=self.reasoning)
+        blob = json.dumps(d, ensure_ascii=False, sort_keys=True)
         return hashlib.sha1(blob.encode("utf-8")).hexdigest()
 
     def chat(self, messages: list[dict], *, stage: str = "", max_tokens: int | None = None) -> LLMResponse:
