@@ -21,6 +21,12 @@
     responses  /v1/responses（OpenAI 的新接口；有些中转站的 codex 渠道只支持这种）
   responses 模式下不传 temperature（推理模型不接受），用流式接收，
   推理强度由 REPORANK_LLM_REASONING 设置（默认 low）
+
+  chat_tools() 支持原生的 Function Calling（W9 Agent 用）。消息用一套与接口无关的
+  内部格式，发送前再转成 chat 或 responses 各自的格式：
+    {"role": "assistant", "content": "...", "tool_calls": [{"id", "name", "arguments"}]}
+    {"role": "tool", "tool_call_id": "...", "content": "..."}
+  工具定义同样是内部格式 {"name", "description", "parameters"}
 """
 
 from __future__ import annotations
@@ -70,8 +76,27 @@ class LLMResponse:
     cached: bool
 
 
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: str  # JSON 字符串，由调用方解析：模型可能给出不合法的 JSON
+
+
+@dataclass
+class ToolTurn:
+    text: str
+    tool_calls: list[ToolCall]
+    prompt_tokens: int
+    completion_tokens: int
+    latency: float
+    cached: bool
+
+
 # transport(model, messages, temperature, max_tokens) -> (text, prompt_tokens, completion_tokens)
 Transport = Callable[[str, list, float, int], tuple[str, int, int]]
+# tool_transport(model, messages, tools, max_tokens) -> (text, [{"id","name","arguments"}], pt, ct)
+ToolTransport = Callable[[str, list, list, int], tuple[str, list[dict], int, int]]
 
 
 def load_dotenv(path: str | Path = ".env") -> None:
@@ -141,6 +166,118 @@ def collect_stream(events) -> tuple[str, int, int]:
     return text, (getattr(u, "input_tokens", 0) or 0), (getattr(u, "output_tokens", 0) or 0)
 
 
+# ---------------------------------------------------------------- Function Calling
+
+def tools_to_chat(tools: list[dict]) -> list[dict]:
+    return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                              "parameters": t["parameters"]}} for t in tools]
+
+
+def tools_to_responses(tools: list[dict]) -> list[dict]:
+    return [{"type": "function", "name": t["name"], "description": t["description"],
+             "parameters": t["parameters"]} for t in tools]
+
+
+def messages_to_chat(messages: list[dict]) -> list[dict]:
+    out = []
+    for m in messages:
+        if m["role"] == "assistant":
+            d = {"role": "assistant", "content": m.get("content") or None}
+            if m.get("tool_calls"):
+                d["tool_calls"] = [{"id": c["id"], "type": "function",
+                                    "function": {"name": c["name"], "arguments": c["arguments"]}}
+                                   for c in m["tool_calls"]]
+            out.append(d)
+        elif m["role"] == "tool":
+            out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
+        else:
+            out.append({"role": m["role"], "content": m["content"]})
+    return out
+
+
+def messages_to_responses(messages: list[dict]) -> tuple[str, list[dict]]:
+    """返回 (instructions, input)。
+
+    store=False 时服务端不保存上一轮，历史要整个发回去。function_call 只带
+    call_id、name、arguments，不带服务端的 item id：那些 id 没有被保存，带上反而会报错。
+    """
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    items: list[dict] = []
+    for m in messages:
+        r = m["role"]
+        if r == "system":
+            continue
+        if r == "assistant":
+            if m.get("content"):
+                items.append({"role": "assistant", "content": m["content"]})
+            for c in m.get("tool_calls") or []:
+                items.append({"type": "function_call", "call_id": c["id"], "name": c["name"],
+                              "arguments": c["arguments"]})
+        elif r == "tool":
+            items.append({"type": "function_call_output", "call_id": m["tool_call_id"], "output": m["content"]})
+        else:
+            items.append({"role": r, "content": m["content"]})
+    return system or DEFAULT_INSTRUCTIONS, items
+
+
+def collect_tool_stream(events) -> tuple[str, list[dict], int, int]:
+    """从 responses 的流式事件里拼出文本、工具调用和用量。"""
+    parts: list[str] = []
+    calls: list[dict] = []
+    final = None
+    for ev in events:
+        t = getattr(ev, "type", "")
+        if t == "response.output_text.delta":
+            parts.append(ev.delta)
+        elif t == "response.output_item.done":
+            it = getattr(ev, "item", None)
+            if getattr(it, "type", "") == "function_call":
+                calls.append({"id": it.call_id, "name": it.name, "arguments": it.arguments or "{}"})
+        elif t in ("response.completed", "response.incomplete"):
+            final = ev.response
+        elif t in ("response.failed", "error"):
+            r = getattr(ev, "response", None)
+            err = getattr(r, "error", None) or getattr(ev, "message", None) or t
+            raise TransientLLMError(f"responses 流返回错误: {err}")
+    if final is not None:
+        if not calls:  # 有的实现不发 output_item.done，只在最后给完整输出
+            for it in getattr(final, "output", None) or []:
+                if getattr(it, "type", "") == "function_call":
+                    calls.append({"id": it.call_id, "name": it.name, "arguments": it.arguments or "{}"})
+        if not parts:
+            parts.append(getattr(final, "output_text", "") or "")
+    u = getattr(final, "usage", None)
+    return "".join(parts), calls, (getattr(u, "input_tokens", 0) or 0), (getattr(u, "output_tokens", 0) or 0)
+
+
+def _openai_tool_transport(base_url: str, api_key: str, timeout: float,
+                           api: str = "chat", reasoning: str | None = DEFAULT_REASONING) -> ToolTransport:
+    import openai
+
+    client = openai.OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
+
+    def call_chat(model, messages, tools, max_tokens):
+        resp = _call_guarded(lambda: client.chat.completions.create(
+            model=model, messages=messages_to_chat(messages), tools=tools_to_chat(tools),
+            max_tokens=max_tokens,
+        ), "chat")
+        msg = resp.choices[0].message
+        calls = [{"id": c.id, "name": c.function.name, "arguments": c.function.arguments or "{}"}
+                 for c in (msg.tool_calls or [])]
+        u = resp.usage
+        return msg.content or "", calls, (u.prompt_tokens if u else 0), (u.completion_tokens if u else 0)
+
+    def call_responses(model, messages, tools, max_tokens):
+        instructions, inp = messages_to_responses(messages)
+        kw = dict(model=model, instructions=instructions, input=inp, tools=tools_to_responses(tools),
+                  max_output_tokens=max_tokens, store=False, stream=True)
+        if reasoning and reasoning != "default":
+            kw["reasoning"] = {"effort": reasoning}
+        return _call_guarded(lambda: collect_tool_stream(client.responses.create(**kw)), "responses")
+
+    return call_responses if api == "responses" else call_chat
+
+
 def _openai_transport(base_url: str, api_key: str, timeout: float,
                       api: str = "chat", reasoning: str | None = DEFAULT_REASONING) -> Transport:
     import openai
@@ -182,6 +319,7 @@ class LLMClient:
         api: str = "chat",
         reasoning: str | None = DEFAULT_REASONING,
         transport: Transport | None = None,
+        tool_transport: ToolTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.model = model
@@ -202,7 +340,9 @@ class LLMClient:
             if not base_url:
                 raise LLMConfigError(f"缺少接口地址：请设置 {ENV_BASE_URL}，或用 --provider 指定服务商")
             transport = _openai_transport(base_url, api_key, timeout, api, self.reasoning)
+            tool_transport = _openai_tool_transport(base_url, api_key, timeout, api, self.reasoning)
         self._transport = transport
+        self._tool_transport = tool_transport
         self.usage = {"calls": 0, "cached_calls": 0, "prompt_tokens": 0,
                       "completion_tokens": 0, "latency_s": 0.0, "retries": 0}
 
@@ -225,8 +365,10 @@ class LLMClient:
     def set_trace(self, fn: Callable[[dict], None] | None) -> None:
         self._trace = fn
 
-    def _key(self, messages: list, max_tokens: int) -> str:
+    def _key(self, messages: list, max_tokens: int, tools: list | None = None) -> str:
         d = {"m": self.model, "msg": messages, "t": self.temperature, "mt": max_tokens}
+        if tools is not None:
+            d["tools"] = tools
         if self.api != "chat":  # chat 模式保持原来的 key，旧缓存仍然有效
             d.update(api=self.api, r=self.reasoning)
         blob = json.dumps(d, ensure_ascii=False, sort_keys=True)
@@ -247,18 +389,9 @@ class LLMClient:
             except (OSError, ValueError, KeyError):
                 pass
 
-        delay = 2.0
-        for attempt in range(self.max_retries + 1):
-            t0 = time.time()
-            try:
-                text, pt, ct = self._transport(self.model, messages, self.temperature, max_tokens)
-                break
-            except TransientLLMError:
-                if attempt == self.max_retries:
-                    raise
-                self.usage["retries"] += 1
-                self._sleep(delay)
-                delay *= 2
+        t0 = time.time()
+        text, pt, ct = self._retry(
+            lambda: self._transport(self.model, messages, self.temperature, max_tokens))
 
         resp = LLMResponse(text, pt, ct, time.time() - t0, False)
         self.usage["calls"] += 1
@@ -274,6 +407,68 @@ class LLMClient:
             tmp.replace(path)
         self._emit(stage, messages, resp)
         return resp
+
+    def _retry(self, fn):
+        delay = 2.0
+        for attempt in range(self.max_retries + 1):
+            try:
+                return fn()
+            except TransientLLMError:
+                if attempt == self.max_retries:
+                    raise
+                self.usage["retries"] += 1
+                self._sleep(delay)
+                delay *= 2
+
+    def chat_tools(self, messages: list[dict], tools: list[dict], *, stage: str = "",
+                   max_tokens: int | None = None) -> ToolTurn:
+        """一轮带工具的对话。返回模型的文字和它要调用的工具（可能为空）。"""
+        if self._tool_transport is None:
+            raise LLMConfigError("这个客户端没有配置工具调用")
+        max_tokens = max_tokens or self.max_tokens
+        key = self._key(messages, max_tokens, tools)
+        path = LLM_CACHE / key[:2] / f"{key}.json"
+
+        if self.use_cache and path.exists():
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+                turn = ToolTurn(d["text"], [ToolCall(**c) for c in d["calls"]],
+                                d["prompt_tokens"], d["completion_tokens"], 0.0, True)
+                self.usage["cached_calls"] += 1
+                self._emit_tools(stage, messages, turn)
+                return turn
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+        t0 = time.time()
+        text, calls, pt, ct = self._retry(
+            lambda: self._tool_transport(self.model, messages, tools, max_tokens))
+        turn = ToolTurn(text, [ToolCall(c["id"], c["name"], c["arguments"]) for c in calls],
+                        pt, ct, time.time() - t0, False)
+        self.usage["calls"] += 1
+        self.usage["prompt_tokens"] += pt
+        self.usage["completion_tokens"] += ct
+        self.usage["latency_s"] += turn.latency
+
+        if self.use_cache:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"text": text, "calls": calls, "prompt_tokens": pt,
+                                       "completion_tokens": ct}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        self._emit_tools(stage, messages, turn)
+        return turn
+
+    def _emit_tools(self, stage: str, messages: list, turn: ToolTurn) -> None:
+        if self._trace:
+            # agent 的历史每一步都在变长，只记最新一条，完整历史由 agent 自己落盘
+            self._trace({
+                "stage": stage, "model": self.model, "last_message": messages[-1] if messages else None,
+                "n_messages": len(messages), "response": turn.text,
+                "tool_calls": [c.__dict__ for c in turn.tool_calls],
+                "prompt_tokens": turn.prompt_tokens, "completion_tokens": turn.completion_tokens,
+                "latency": round(turn.latency, 3), "cached": turn.cached,
+            })
 
     def _emit(self, stage: str, messages: list, resp: LLMResponse) -> None:
         if self._trace:
@@ -291,11 +486,30 @@ class ScriptedLLM(LLMClient):
     便于测试检查流水线发出了什么请求。
     """
 
-    def __init__(self, responses: list[str] | None = None, default: str = "") -> None:
+    def __init__(self, responses: list[str] | None = None, default: str = "",
+                 tool_turns: list[dict] | None = None, default_tool_turn: dict | None = None) -> None:
+        """tool_turns 的每一项：{"text": "...", "calls": [("工具名", {参数})]}。"""
         self._queue = list(responses or [])
         self._default = default
+        self._tool_queue = list(tool_turns or [])
+        self._default_tool_turn = default_tool_turn or {"text": "", "calls": []}
+        self._n_calls = 0
         self.calls: list[tuple[str, list]] = []
-        super().__init__("scripted", transport=self._next, use_cache=False)
+        super().__init__("scripted", transport=self._next, tool_transport=self._next_tools, use_cache=False)
+
+    def _next_tools(self, model, messages, tools, max_tokens):
+        t = self._tool_queue.pop(0) if self._tool_queue else self._default_tool_turn
+        calls = []
+        for name, args in t.get("calls", []):
+            self._n_calls += 1
+            calls.append({"id": f"call_{self._n_calls}", "name": name,
+                          "arguments": args if isinstance(args, str) else json.dumps(args)})
+        size = sum(len(str(m.get("content") or "")) for m in messages) // 4
+        return t.get("text", ""), calls, size, 10
+
+    def chat_tools(self, messages, tools, *, stage="", max_tokens=None):
+        self.calls.append((stage, list(messages)))
+        return super().chat_tools(messages, tools, stage=stage, max_tokens=max_tokens)
 
     def _next(self, model, messages, temperature, max_tokens):
         text = self._queue.pop(0) if self._queue else self._default
