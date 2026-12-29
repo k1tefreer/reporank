@@ -10,6 +10,10 @@
   # 3. 和 W8 对比
   python scripts/agent_report.py results/agent_try5 --workflow results/wf_sol_dev50_top20
 
+  # 4. W10：观察遮蔽，和完整历史对比
+  python scripts/run_agent.py --data data/swebench_lite.jsonl --limit 50 --context mask --run-name agent_mask
+  python scripts/context_report.py results/agent_mask --baseline results/agent_full
+
 起点和 W8 最终配置一致：issue + rrf-best 前 20 个候选（附每个文件定义的顶层名字）。
 区别只在于 agent 可以调用工具，自己决定看什么、改什么、要不要放弃。
 
@@ -37,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from run_workflow import build_retriever, make_reader  # noqa: E402
 
+from reporank.agent.context import MaskConfig  # noqa: E402
 from reporank.agent.loop import AgentConfig, ReActAgent  # noqa: E402
 from reporank.agent.tools import RepoEnv  # noqa: E402
 from reporank.data import repo as repo_mod  # noqa: E402
@@ -62,6 +67,10 @@ def main() -> None:
     ap.add_argument("--local-corpus", help="用本地目录当仓库（跳过 git），用于冒烟测试")
     ap.add_argument("--top-n", type=int, default=20, help="起始候选数（W8 最终配置为 20）")
     ap.add_argument("--max-steps", type=int, default=20)
+    ap.add_argument("--context", choices=["full", "mask"], default="full",
+                    help="full：每步发完整历史（W9）；mask：遮蔽较早的长工具输出（W10）")
+    ap.add_argument("--keep-last", type=int, default=3, help="mask 模式下原样保留的最近工具输出条数")
+    ap.add_argument("--mask-min-chars", type=int, default=600, help="短于此长度的工具输出不遮蔽")
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--out", default="results")
     ap.add_argument("--run-name", default="")
@@ -75,14 +84,16 @@ def main() -> None:
         except LLMConfigError as e:
             sys.exit(f"LLM 配置错误：{e}")
 
-    agent = ReActAgent(llm, AgentConfig(max_steps=args.max_steps))
+    agent = ReActAgent(llm, AgentConfig(max_steps=args.max_steps, context=args.context,
+                                        mask=MaskConfig(args.keep_last, args.mask_min_chars)))
     make_retriever = build_retriever(args.emb_model)
 
     instances = load_jsonl(args.data)[args.offset : args.offset + args.limit]
     run_name = args.run_name or f"agent_{args.llm}_{datetime.now():%m%d_%H%M}"
     out = Path(args.out) / run_name
     out.mkdir(parents=True, exist_ok=True)
-    print(f"running agent [{llm.model} via {getattr(llm, 'api', '-')}] on {len(instances)} instances -> {out}")
+    print(f"running agent [{llm.model} via {getattr(llm, 'api', '-')}, context={args.context}] "
+          f"on {len(instances)} instances -> {out}")
 
     rows: list[dict] = []
     t_start = time.time()
@@ -141,7 +152,8 @@ def main() -> None:
                 f"{row['stop_reason']:<12} patch={'Y' if row['has_patch'] else '-'} "
                 f"file={'Y' if row['file_hit'] else '-'} line={'Y' if row['line_hit'] else '-'} "
                 f"seen_gold={'Y' if row['seen_gold'] else '-'} steps={row['steps']:>2} "
-                f"tokens={u.get('prompt_tokens', 0)}+{u.get('completion_tokens', 0)}")
+                f"tokens={u.get('total_prompt_tokens', 0)}+{u.get('total_completion_tokens', 0)}"
+                + (f" masked={row['masked']}" if args.context == "mask" else ""))
             print(f"  [{k}/{len(instances)}] {ins.instance_id:32} {flag}")
 
     ok = [r for r in rows if "error" not in r]
@@ -164,8 +176,13 @@ def main() -> None:
         "mean_steps": mean(r["steps"] for r in ok) if ok else 0.0,
         "max_steps_used": max((r["steps"] for r in ok), default=0),
         "tool_calls": dict(tools),
+        "repeat_views": sum(r["repeat_views"] for r in ok),
+        "sent_chars": sum(r["sent_chars"] for r in ok),
         "llm_calls": llm.usage["calls"], "llm_cached_calls": llm.usage["cached_calls"],
         "prompt_tokens": llm.usage["prompt_tokens"], "completion_tokens": llm.usage["completion_tokens"],
+        "total_prompt_tokens": llm.usage["total_prompt_tokens"],
+        "total_completion_tokens": llm.usage["total_completion_tokens"],
+        "provider_cached_tokens": llm.usage["provider_cached_tokens"],
         "seconds": round(time.time() - t_start, 1),
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
@@ -186,8 +203,11 @@ def main() -> None:
     print(f"  过程   结束方式 {summary['stop_reasons']}   平均步数 {summary['mean_steps']:.1f}   "
           f"最多 {summary['max_steps_used']}")
     print(f"  工具   {summary['tool_calls']}")
-    print(f"  用量   调用 {summary['llm_calls']} 次（缓存命中 {summary['llm_cached_calls']}）   "
-          f"token {summary['prompt_tokens']} 输入 + {summary['completion_tokens']} 输出")
+    print(f"  用量   调用 {summary['llm_calls']} 次（本地缓存命中 {summary['llm_cached_calls']}）   "
+          f"计费 token {summary['prompt_tokens']} 输入 + {summary['completion_tokens']} 输出   "
+          f"其中服务商缓存命中 {summary['provider_cached_tokens']}")
+    print(f"         全部 token（含本地缓存命中）{summary['total_prompt_tokens']} 输入 + "
+          f"{summary['total_completion_tokens']} 输出   重复查看 {summary['repeat_views']} 次")
     print(f"\nsaved -> {out}")
 
 

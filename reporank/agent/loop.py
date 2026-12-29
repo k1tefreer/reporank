@@ -9,6 +9,9 @@
 
 结束方式记在 stop_reason 里：finish / give_up / max_steps / no_tool_call。
 到达步数上限时，已经通过校验的修改照样提交。
+
+W10 起可以开启上下文管理（context="mask"，见 context.py）：发给模型之前，
+把较早的长工具输出换成一行占位。原始历史不变，完整对话照样落盘。
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from dataclasses import asdict, dataclass, field
 
 from ..llm.client import LLMClient
 from . import prompts
+from .context import MaskConfig, mask_observations
 from .tools import TOOLS, RepoEnv
 
 
@@ -29,6 +33,8 @@ class AgentConfig:
     max_idle_turns: int = 2         # 连续几轮不调用工具就结束
     max_issue_chars: int = 6000
     max_tokens: int = 4096          # 每轮模型输出上限（含推理）
+    context: str = "full"           # full：每步发完整历史（W9）；mask：观察遮蔽（W10）
+    mask: MaskConfig = field(default_factory=MaskConfig)
 
 
 @dataclass
@@ -54,6 +60,9 @@ class AgentResult:
     log: list[StepLog] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
     seconds: float = 0.0
+    masked: int = 0                 # 最后一步发送时被遮蔽的工具输出条数
+    sent_chars: int = 0             # 各步发给模型的消息总字符数（输入规模的代理量，不依赖计费口径）
+    repeat_views: int = 0           # 参数完全相同的 view_file 重复调用次数：遮蔽的副作用
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -91,7 +100,12 @@ class ReActAgent:
 
         for step in range(1, cfg.max_steps + 1):
             res.steps = step
-            turn = self.llm.chat_tools(messages, TOOLS, stage=f"agent:{step}", max_tokens=cfg.max_tokens)
+            sent = messages
+            if cfg.context == "mask":
+                sent, res.masked = mask_observations(messages, cfg.mask)
+            res.sent_chars += sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls") or []))
+                                  for m in sent)
+            turn = self.llm.chat_tools(sent, TOOLS, stage=f"agent:{step}", max_tokens=cfg.max_tokens)
             messages.append({"role": "assistant", "content": turn.text,
                              "tool_calls": [c.__dict__ for c in turn.tool_calls]})
 
@@ -132,6 +146,8 @@ class ReActAgent:
         res.viewed_files = list(env.viewed)
         res.edited_files = sorted(env.working)
         res.tool_counts = dict(counts)
+        seen: Counter = Counter(json.dumps(s.args, sort_keys=True) for s in res.log if s.tool == "view_file")
+        res.repeat_views = sum(c - 1 for c in seen.values())
         res.usage = {k: self.llm.usage[k] - u0.get(k, 0) for k in self.llm.usage}
         res.seconds = round(time.time() - t0, 2)
         if transcript is not None:

@@ -96,13 +96,13 @@ class TestToolStream:
                                                              arguments='{"pattern": "E028"}')),
                NS(type="response.output_item.done", item=NS(type="reasoning")),
                self._done()]
-        text, calls, pt, ct = L.collect_tool_stream(evs)
-        assert text == "ok " and (pt, ct) == (50, 7)
+        text, calls, pt, ct, cached = L.collect_tool_stream(evs)
+        assert text == "ok " and (pt, ct, cached) == (50, 7, 0)
         assert calls == [{"id": "c9", "name": "grep", "arguments": '{"pattern": "E028"}'}]
 
     def test_falls_back_to_final_output(self):
         out = [NS(type="function_call", call_id="c1", name="view_file", arguments='{"path": "a.py"}')]
-        _, calls, _, _ = L.collect_tool_stream([self._done(output=out)])
+        _, calls, _, _, _ = L.collect_tool_stream([self._done(output=out)])
         assert calls[0]["name"] == "view_file"
 
     def test_failed_event(self):

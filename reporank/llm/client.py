@@ -95,7 +95,7 @@ class ToolTurn:
 
 # transport(model, messages, temperature, max_tokens) -> (text, prompt_tokens, completion_tokens)
 Transport = Callable[[str, list, float, int], tuple[str, int, int]]
-# tool_transport(model, messages, tools, max_tokens) -> (text, [{"id","name","arguments"}], pt, ct)
+# tool_transport(model, messages, tools, max_tokens) -> (text, [{"id","name","arguments"}], pt, ct[, cached_pt])
 ToolTransport = Callable[[str, list, list, int], tuple[str, list[dict], int, int]]
 
 
@@ -220,8 +220,17 @@ def messages_to_responses(messages: list[dict]) -> tuple[str, list[dict]]:
     return system or DEFAULT_INSTRUCTIONS, items
 
 
-def collect_tool_stream(events) -> tuple[str, list[dict], int, int]:
-    """从 responses 的流式事件里拼出文本、工具调用和用量。"""
+def _cached_input(u, details_attr: str) -> int:
+    """服务商的前缀缓存命中的输入 token 数（按折扣计费）。没有这项信息时为 0。"""
+    d = getattr(u, details_attr, None)
+    return (getattr(d, "cached_tokens", 0) or 0) if d is not None else 0
+
+
+def collect_tool_stream(events) -> tuple[str, list[dict], int, int, int]:
+    """从 responses 的流式事件里拼出文本、工具调用和用量。
+
+    返回 (文本, 工具调用, 输入 token, 输出 token, 其中命中服务商缓存的输入 token)。
+    """
     parts: list[str] = []
     calls: list[dict] = []
     final = None
@@ -247,7 +256,8 @@ def collect_tool_stream(events) -> tuple[str, list[dict], int, int]:
         if not parts:
             parts.append(getattr(final, "output_text", "") or "")
     u = getattr(final, "usage", None)
-    return "".join(parts), calls, (getattr(u, "input_tokens", 0) or 0), (getattr(u, "output_tokens", 0) or 0)
+    return ("".join(parts), calls, (getattr(u, "input_tokens", 0) or 0), (getattr(u, "output_tokens", 0) or 0),
+            _cached_input(u, "input_tokens_details"))
 
 
 def _openai_tool_transport(base_url: str, api_key: str, timeout: float,
@@ -265,7 +275,8 @@ def _openai_tool_transport(base_url: str, api_key: str, timeout: float,
         calls = [{"id": c.id, "name": c.function.name, "arguments": c.function.arguments or "{}"}
                  for c in (msg.tool_calls or [])]
         u = resp.usage
-        return msg.content or "", calls, (u.prompt_tokens if u else 0), (u.completion_tokens if u else 0)
+        return (msg.content or "", calls, (u.prompt_tokens if u else 0), (u.completion_tokens if u else 0),
+                _cached_input(u, "prompt_tokens_details"))
 
     def call_responses(model, messages, tools, max_tokens):
         instructions, inp = messages_to_responses(messages)
@@ -343,8 +354,13 @@ class LLMClient:
             tool_transport = _openai_tool_transport(base_url, api_key, timeout, api, self.reasoning)
         self._transport = transport
         self._tool_transport = tool_transport
-        self.usage = {"calls": 0, "cached_calls": 0, "prompt_tokens": 0,
-                      "completion_tokens": 0, "latency_s": 0.0, "retries": 0}
+        # cached_calls 是本地磁盘缓存命中（不计费）；provider_cached_tokens 是服务商的前缀缓存
+        # 命中的输入 token（照常计入 prompt_tokens，但按折扣计费）
+        # total_* 把本地缓存命中的调用也算上：比较两种配置的输入规模时要用它，
+        # 否则先跑的配置填好的缓存会让后跑的配置看起来更省
+        self.usage = {"calls": 0, "cached_calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                      "provider_cached_tokens": 0, "total_prompt_tokens": 0, "total_completion_tokens": 0,
+                      "latency_s": 0.0, "retries": 0}
 
     def __repr__(self) -> str:  # 不打印 key
         return f"LLMClient(model={self.model!r}, base_url={self.base_url!r}, api={self.api!r})"
@@ -384,6 +400,7 @@ class LLMClient:
                 d = json.loads(path.read_text(encoding="utf-8"))
                 resp = LLMResponse(d["text"], d["prompt_tokens"], d["completion_tokens"], 0.0, True)
                 self.usage["cached_calls"] += 1
+                self._count_total(resp.prompt_tokens, resp.completion_tokens)
                 self._emit(stage, messages, resp)
                 return resp
             except (OSError, ValueError, KeyError):
@@ -397,6 +414,7 @@ class LLMClient:
         self.usage["calls"] += 1
         self.usage["prompt_tokens"] += pt
         self.usage["completion_tokens"] += ct
+        self._count_total(pt, ct)
         self.usage["latency_s"] += resp.latency
 
         if self.use_cache:
@@ -407,6 +425,10 @@ class LLMClient:
             tmp.replace(path)
         self._emit(stage, messages, resp)
         return resp
+
+    def _count_total(self, pt: int, ct: int) -> None:
+        self.usage["total_prompt_tokens"] += pt
+        self.usage["total_completion_tokens"] += ct
 
     def _retry(self, fn):
         delay = 2.0
@@ -435,19 +457,23 @@ class LLMClient:
                 turn = ToolTurn(d["text"], [ToolCall(**c) for c in d["calls"]],
                                 d["prompt_tokens"], d["completion_tokens"], 0.0, True)
                 self.usage["cached_calls"] += 1
+                self._count_total(turn.prompt_tokens, turn.completion_tokens)
                 self._emit_tools(stage, messages, turn)
                 return turn
             except (OSError, ValueError, KeyError, TypeError):
                 pass
 
         t0 = time.time()
-        text, calls, pt, ct = self._retry(
-            lambda: self._tool_transport(self.model, messages, tools, max_tokens))
+        out = self._retry(lambda: self._tool_transport(self.model, messages, tools, max_tokens))
+        text, calls, pt, ct = out[:4]
+        cpt = out[4] if len(out) > 4 else 0
         turn = ToolTurn(text, [ToolCall(c["id"], c["name"], c["arguments"]) for c in calls],
                         pt, ct, time.time() - t0, False)
         self.usage["calls"] += 1
         self.usage["prompt_tokens"] += pt
         self.usage["completion_tokens"] += ct
+        self.usage["provider_cached_tokens"] += cpt
+        self._count_total(pt, ct)
         self.usage["latency_s"] += turn.latency
 
         if self.use_cache:
